@@ -31,3 +31,5 @@ Level commands, artist, embed, report, Blehhh, Poop, level-67/6777, modcheck, rb
 
 ## Separate credentials
 Do not reuse the 3ST token or MongoDB database. Set the UNI token and a separate MongoDB URI in the UNI hosting environment.
+
+Set the Discord application description manually in the Developer Portal to the exact text above; Discord's normal bot API cannot force-edit that application-level field.
