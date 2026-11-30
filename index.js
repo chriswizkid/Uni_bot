@@ -720,7 +720,7 @@ async function sendTodPrompt(message, kind) {
 }
 
 function buildCommandsPayload(prefix, requestedPage = 0) {
-  const commands = commandList(prefix).filter(([usage]) => ![...EXCLUDED_COMMANDS].some(name => usage.toLowerCase().includes(prefix + name)));
+  const commands = commandList(prefix).filter(([usage]) => { const head = usage.trim().split(' ')[0]; return !head.split('/').some(token => EXCLUDED_COMMANDS.has(token.replace(prefix, '').toLowerCase())); });
   const pageSize = 8;
   const pageCount = Math.max(1, Math.ceil(commands.length / pageSize));
   const page = Math.max(0, Math.min(pageCount - 1, Number(requestedPage) || 0));
