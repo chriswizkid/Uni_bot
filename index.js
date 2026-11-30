@@ -225,24 +225,24 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 const UNI_GUILD_ID = process.env.GUILD_ID || '1546213613423820990';
 const OWNER_USER_IDS = (process.env.OWNER_USER_IDS || '').split(',').map(x => x.trim()).filter(Boolean);
 const STAFF_ROLE_ID = process.env.STAFF_ROLE_ID || '';
-const LEVEL_30_ROLE_ID = '1572498737673277460';
-const LEVEL_67_ROLE_ID = '1572502684811132958';
+const LEVEL_30_ROLE_ID = '';
+const LEVEL_67_ROLE_ID = '';
 const LEVEL_ROLE_IDS = {
-  2: '1572498502582272060',
-  5: '1572498555665522779',
-  10: '1572498585398943786',
-  15: '1572498636695273554',
-  20: '1572498706308005978',
+  2: '',
+  5: '',
+  10: '',
+  15: '',
+  20: '',
   30: LEVEL_30_ROLE_ID,
-  40: '1572498770145452043',
-  50: '1572499207053381692',
+  40: '',
+  50: '',
   67: LEVEL_67_ROLE_ID,
 };
-const GIFT_6777_ROLE_ID = '1572502401091375265';
-const BLEHHH_BOOSTER_ROLE_ID = '1572501664819191880';
-const BLEHHH_BOOSTER_TOO_ROLE_ID = '1572499454949326848';
-const BLEHHH_ROLE_ID = '1572502155921723412';
-const POOP_ROLE_ID = '1572502299199283240';
+const GIFT_6777_ROLE_ID = '';
+const BLEHHH_BOOSTER_ROLE_ID = '';
+const BLEHHH_BOOSTER_TOO_ROLE_ID = '';
+const BLEHHH_ROLE_ID = '';
+const POOP_ROLE_ID = '';
 const BIRTHDAY_ROLE_ID = process.env.BIRTHDAY_ROLE_ID || '';
 
 function isOwnerMember(member) {
@@ -2480,9 +2480,9 @@ async function handleCommandMessage(message) {
       if(!message.guild.members.me?.permissions.has(PermissionsBitField.Flags.ManageRoles))return sendTemp(message.channel,'❌ I need Manage Roles.',5000);
       const role=message.guild.roles.cache.get(roleId);if(!role)return sendTemp(message.channel,'❌ Birthday role not found.',5000);
       await target.roles.add(role,'Birthday effect by '+message.author.tag);
-      const birthdayEmoji=message.guild.emojis.cache.find(e=>e.name==='birthday')||':birthday:';
+      const birthdayEmoji=message.guild.emojis.cache.find(e=>e.name==='birthday')||'🎂';
       scheduleTimedReaction(message.guild,target.id,{kind:'birthday',emoji:String(birthdayEmoji),roleId:roleId,expiresAt:Date.now()+86400000});
-      return sendTemp(message.channel,'🎂 '+target+' has the birthday role and reactions for 24 hours.',5000);
+      return sendTemp(message.channel,':birthday: '+target+' has the birthday role and reactions for 24 hours.',5000);
     }
 
     if (cmd === '6777' || cmd === 'poop' || cmd === 'reactset') {
@@ -2496,7 +2496,7 @@ async function handleCommandMessage(message) {
         const wait=cooldownSeconds(message.guild.id,message.author.id,'poop');if(wait)return sendTemp(message.channel,'⏳ Wait '+wait+'s before using ?poop again.',4000);
         kind='poop';emoji='💩';roleId=POOP_ROLE_ID;duration=300000;
       }else{
-        const allowed=[STAFF_ROLE_ID, LEVEL_67_ROLE_ID, BLEHHH_BOOSTER_ROLE_ID, BLEHHH_BOOSTER_TOO_ROLE_ID];
+        const allowed=[STAFF_ROLE_ID].filter(Boolean);
         if(!isOwnerMember(message.member)&&!hasAnyRoleOrAdmin(message.member,allowed))return sendTemp(message.channel,'you dont have permission to use this',5000);
         const rest=args.filter(x=>!/^<@!?\d+>$/.test(x));
         emoji=rest[0];duration=parseDuration(rest[1]);
