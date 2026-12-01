@@ -21,7 +21,7 @@ Use `-setwelcome #channel`. The welcome message is:
 The image overlay uses the Fredoka font family and says:
 `Welcome @user to UNI 🪐!`
 
-Place the supplied star-and-cloud image at `assets/uni-welcome-bg.png`. The image asset still needs to be supplied in this repository.
+The welcome card uses `assets/uni-welcome-bg.png` at its original brightness. Keep the supplied star-and-cloud image at that exact path.
 
 ## Kept
 Moderation, tickets and ticket panel editor, invite tracking, role tools, welcome/goodbye, utilities, Reaction Set, Kiss, Birthday and other non-excluded systems.
