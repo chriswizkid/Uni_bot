@@ -20,18 +20,25 @@ const {
   OverwriteType,
   AuditLogEvent,
   WebhookClient,
+  Options,
 } = require('discord.js');
 
 const fs = require('fs');
 const path = require('path');
 const { MongoClient } = require('mongodb');
 const crypto = require('crypto');
+const sharp = require('sharp');
+// Keep libvips worker/cache usage predictable on small ModVC instances.
+sharp.concurrency(1);
+sharp.cache({ memory: 24, files: 10, items: 20 });
 
 const MONGODB_URI = process.env.MONGODB_URI;
 const MONGODB_DB_NAME = process.env.MONGODB_DB_NAME || 'uni_bot';
 let mongoClient = null;
 let mongoCollection = null;
-let mongoSaveQueue = Promise.resolve();
+let saveTimer = null;
+let saveInProgress = null;
+let saveRequested = false;
 let runtimeLockCollection = null;
 let processedCommandCollection = null;
 let runtimeLockHeartbeat = null;
@@ -42,6 +49,15 @@ const TOKEN = process.env.DISCORD_TOKEN || process.env.MY_DISC_TOKEN || process.
 if (!TOKEN) throw new Error('Missing DISCORD_TOKEN environment variable.');
 
 const client = new Client({
+  // Bound high-volume caches so message/member bursts cannot grow RAM indefinitely.
+  makeCache: Options.cacheWithLimits({
+    MessageManager: 75,
+    GuildMemberManager: 1000,
+    UserManager: 1000,
+  }),
+  sweepers: {
+    messages: { interval: 300, lifetime: 900 },
+  },
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMembers,
@@ -86,23 +102,60 @@ function loadData() {
 }
 
 function saveData() {
-  const snapshot = structuredClone(data);
-  try {
-    fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
-    fs.writeFileSync(DATA_FILE, JSON.stringify(snapshot, null, 2));
-  } catch (error) {
-    console.error('Could not save bot data locally:', error);
-  }
+  // Coalesce bursts of events/commands into one snapshot and one DB write.
+  saveRequested = true;
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    flushSaveData().catch(error => console.error('Could not flush bot data:', error));
+  }, 600);
+  saveTimer.unref?.();
+}
 
-  if (mongoCollection) {
-    mongoSaveQueue = mongoSaveQueue
-      .then(() => mongoCollection.replaceOne(
-        { _id: 'main' },
-        { _id: 'main', payload: snapshot, updatedAt: new Date() },
-        { upsert: true }
-      ))
-      .catch(error => console.error('Could not save bot data to MongoDB:', error));
+async function flushSaveData() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
   }
+  if (saveInProgress) {
+    saveRequested = true;
+    await saveInProgress;
+    if (saveRequested) return flushSaveData();
+    return;
+  }
+  if (!saveRequested) return;
+
+  saveRequested = false;
+  const snapshot = structuredClone(data);
+  const serialized = JSON.stringify(snapshot);
+  saveInProgress = (async () => {
+    try {
+      await fs.promises.mkdir(path.dirname(DATA_FILE), { recursive: true });
+      const tempFile = DATA_FILE + '.' + process.pid + '.tmp';
+      await fs.promises.writeFile(tempFile, serialized, 'utf8');
+      await fs.promises.rename(tempFile, DATA_FILE);
+    } catch (error) {
+      console.error('Could not save bot data locally:', error);
+    }
+    if (mongoCollection) {
+      try {
+        await mongoCollection.replaceOne(
+          { _id: 'main' },
+          { _id: 'main', payload: snapshot, updatedAt: new Date() },
+          { upsert: true }
+        );
+      } catch (error) {
+        console.error('Could not save bot data to MongoDB:', error);
+      }
+    }
+  })();
+
+  try {
+    await saveInProgress;
+  } finally {
+    saveInProgress = null;
+  }
+  if (saveRequested) return flushSaveData();
 }
 
 async function initializeMongoDB() {
@@ -112,7 +165,15 @@ async function initializeMongoDB() {
   }
 
   try {
-    mongoClient = new MongoClient(MONGODB_URI, { serverSelectionTimeoutMS: 10000 });
+    mongoClient = new MongoClient(MONGODB_URI, {
+      serverSelectionTimeoutMS: 15000,
+      connectTimeoutMS: 10000,
+      socketTimeoutMS: 45000,
+      maxPoolSize: 5,
+      minPoolSize: 0,
+      maxIdleTimeMS: 30000,
+      retryWrites: true,
+    });
     await mongoClient.connect();
     const db = MONGODB_DB_NAME ? mongoClient.db(MONGODB_DB_NAME) : mongoClient.db();
 
@@ -158,6 +219,7 @@ async function initializeMongoDB() {
       return false;
     }
 
+    let consecutiveHeartbeatFailures = 0;
     runtimeLockHeartbeat = setInterval(async () => {
       try {
         const result = await runtimeLockCollection.updateOne(
@@ -167,14 +229,28 @@ async function initializeMongoDB() {
         if (!result.matchedCount) {
           console.error('FATAL: UNI runtime lock was lost. Disabling this bot process.');
           runtimeReady = false;
+          clearInterval(runtimeLockHeartbeat);
+          runtimeLockHeartbeat = null;
           client.destroy();
           if (mongoClient) await mongoClient.close().catch(() => {});
-          clearInterval(runtimeLockHeartbeat);
+          mongoClient = null;
+          process.exitCode = 1;
+          return;
         }
+        consecutiveHeartbeatFailures = 0;
       } catch (error) {
-        console.error('UNI runtime lock heartbeat failed:', error.message);
-        runtimeReady = false;
-        client.destroy();
+        consecutiveHeartbeatFailures++;
+        console.error(`UNI runtime lock heartbeat failed (${consecutiveHeartbeatFailures}/3):`, error.message);
+        // A single transient MongoDB/TLS timeout must not kill the bot immediately.
+        if (consecutiveHeartbeatFailures >= 3) {
+          runtimeReady = false;
+          clearInterval(runtimeLockHeartbeat);
+          runtimeLockHeartbeat = null;
+          client.destroy();
+          if (mongoClient) await mongoClient.close().catch(() => {});
+          mongoClient = null;
+          process.exitCode = 1;
+        }
       }
     }, 30000);
     runtimeLockHeartbeat.unref?.();
@@ -204,6 +280,7 @@ async function initializeMongoDB() {
 
 async function releaseRuntimeLock() {
   runtimeReady = false;
+  await flushSaveData().catch(error => console.error('Final UNI data save failed:', error));
   if (runtimeLockHeartbeat) clearInterval(runtimeLockHeartbeat);
   runtimeLockHeartbeat = null;
   if (runtimeLockCollection) {
@@ -309,6 +386,13 @@ function recordStaffAction(guildId, moderatorId, action, targetId, reason = '', 
   const last = recentStaffActionKeys.get(dedupeKey) || 0;
   if (now - last < 10000) return false;
   recentStaffActionKeys.set(dedupeKey, now);
+  if (recentStaffActionKeys.size > 5000) {
+    const cutoff = now - 10 * 60 * 1000;
+    for (const [key, timestamp] of recentStaffActionKeys) {
+      if (timestamp < cutoff || recentStaffActionKeys.size > 4000) recentStaffActionKeys.delete(key);
+      if (recentStaffActionKeys.size <= 4000) break;
+    }
+  }
   const stats = staffStatsFor(guildId, moderatorId);
   stats.actions[action] = (stats.actions[action] || 0) + 1;
   stats.lastSeen = now;
@@ -966,7 +1050,7 @@ async function recoverTicketPanels() {
 
     const textChannels = guild.channels.cache.filter(c => c.type === ChannelType.GuildText && c.viewable);
     for (const channel of textChannels.values()) {
-      const messages = await channel.messages.fetch({ limit: 100 }).catch(() => null);
+      const messages = await channel.messages.fetch({ limit: 100, cache: false }).catch(() => null);
       if (!messages) continue;
       for (const msg of messages.values()) {
         const button = msg.components?.flatMap(row => row.components || []).find(comp => comp.customId?.startsWith('ticket:create:'));
@@ -988,7 +1072,7 @@ async function recoverTicketPanels() {
         );
 
         for (const ticketChannel of possibleTickets.values()) {
-          const ticketMessages = await ticketChannel.messages.fetch({ limit: 15 }).catch(() => null);
+          const ticketMessages = await ticketChannel.messages.fetch({ limit: 15, cache: false }).catch(() => null);
           if (!ticketMessages) continue;
           const ticketEmbed = ticketMessages.find(m =>
             m.author?.id === client.user.id &&
@@ -1104,7 +1188,6 @@ client.on('inviteDelete', invite => {
 let welcomeBackgroundPromise;
 
 async function createWelcomeCard(member, memberCount) {
-  const sharp = require('sharp');
   if (!welcomeBackgroundPromise) {
     welcomeBackgroundPromise = (async () => {
       const bgPath = path.join(__dirname, 'assets', 'uni-welcome-bg.png');
@@ -1178,10 +1261,17 @@ client.on('guildMemberAdd', async member => {
   }
   const guildRecords = data.inviteHistory[guild.id] || (data.inviteHistory[guild.id] = {});
   const recentKey = guild.id + ':' + (inviterId || 'unknown');
-  const recent = (recentInviterJoins.get(recentKey) || []).filter(t => Date.now() - t < 10 * 60 * 1000);
-  const accountAge = Date.now() - member.user.createdTimestamp;
+  const now = Date.now();
+  const recent = (recentInviterJoins.get(recentKey) || []).filter(t => now - t < 10 * 60 * 1000);
+  const accountAge = now - member.user.createdTimestamp;
   if (accountAge < 7 * 86400000) recent.push(Date.now());
   recentInviterJoins.set(recentKey, recent);
+  if (recentInviterJoins.size > 2000) {
+    for (const [oldKey, timestamps] of recentInviterJoins) {
+      if (!timestamps.length || now - timestamps[timestamps.length - 1] > 10 * 60 * 1000) recentInviterJoins.delete(oldKey);
+      if (recentInviterJoins.size <= 1500) break;
+    }
+  }
   const suspicious = Boolean(inviterId && accountAge < 7 * 86400000 && recent.length >= 3);
   guildRecords[member.id] = { memberId: member.id, inviterId, joinedAt: Date.now(), leftAt: null, isBot: member.user.bot, suspicious };
   saveData();
@@ -1276,18 +1366,19 @@ client.on('messageCreate', async (message) => {
     }
   }
 
-  // Fetch the current member and emoji list to avoid stale/missing cache entries.
-  const member = await message.guild.members.fetch(message.author.id).catch(error => {
+  // Avoid a member REST request on every message when this optional role is not configured.
+  if (!BLEHHH_ROLE_ID) return;
+  const member = message.member || await message.guild.members.fetch(message.author.id).catch(error => {
     console.error('[BLEHHH] Could not fetch message author member:', error.message);
     return null;
   });
   if (!member?.roles.cache.has(BLEHHH_ROLE_ID)) return;
 
-  const emojis = await message.guild.emojis.fetch().catch(error => {
-    console.error('[BLEHHH] Could not fetch server emojis:', error.message);
-    return null;
-  });
-  const emoji = emojis?.find(e => e.name === 'Blehhh_emoji');
+  const emoji = message.guild.emojis.cache.find(e => e.name === 'Blehhh_emoji')
+    || (await message.guild.emojis.fetch().catch(error => {
+      console.error('[BLEHHH] Could not fetch server emojis:', error.message);
+      return null;
+    }))?.find(e => e.name === 'Blehhh_emoji');
   if (!emoji) {
     console.error('[BLEHHH] Server emoji "blehhh_emoji" was not found. Check the exact emoji name and bot access.');
     return;
@@ -1307,6 +1398,7 @@ client.on('messageDelete', async (message) => {
     const history=deletedSnipes.get(message.channel.id)||[];
     history.unshift({id:message.id,authorId:message.author.id,authorTag:message.author.tag,content:message.content||'[no text]',attachments:[...message.attachments.values()].map(a=>a.url),time:Date.now()});
     deletedSnipes.set(message.channel.id,history.slice(0,100));
+    if (deletedSnipes.size > 200) deletedSnipes.delete(deletedSnipes.keys().next().value);
   } catch(error) { console.error('Snipe capture error:',error); }
 });
 
@@ -1319,6 +1411,7 @@ client.on('messageDeleteBulk', async (messages) => {
       if(history.some(item=>item.id===message.id))continue;
       history.unshift({id:message.id,authorId:message.author.id,authorTag:message.author.tag,content:message.content||'[no text]',attachments:[...message.attachments.values()].map(a=>a.url),time:Date.now()});
       deletedSnipes.set(message.channel.id,history.slice(0,100));
+      if (deletedSnipes.size > 200) deletedSnipes.delete(deletedSnipes.keys().next().value);
     }
   } catch(error) { console.error('Bulk snipe capture error:',error); }
 });
@@ -1334,6 +1427,7 @@ client.on('messageUpdate', async (oldMessage, newMessage) => {
     newContent: newMessage.content || '[no text]',
     time: Date.now(),
   });
+  if (editedSnipes.size > 500) editedSnipes.delete(editedSnipes.keys().next().value);
 });
 
 const processedCommandMessageIds = new Set();
