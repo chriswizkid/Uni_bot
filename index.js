@@ -101,7 +101,9 @@ async function flushData() {
   const serialized = JSON.stringify(snapshot, null, 2);
   dataSaveQueue = dataSaveQueue.then(async () => {
     await fs.promises.mkdir(path.dirname(DATA_FILE), { recursive: true });
-    await fs.promises.writeFile(DATA_FILE, serialized, 'utf8');
+    const tempPath = DATA_FILE + '.tmp';
+    await fs.promises.writeFile(tempPath, serialized, 'utf8');
+    await fs.promises.rename(tempPath, DATA_FILE);
     if (mongoCollection) {
       await mongoCollection.replaceOne(
         { _id: 'main' },
@@ -1156,6 +1158,8 @@ let welcomeBackgroundPromise;
 
 async function renderWelcomeCard(member, memberCount) {
   const sharp = require('sharp');
+  sharp.concurrency(1);
+  sharp.cache({ memory: 32, files: 10, items: 20 });
   if (!welcomeBackgroundPromise) {
     welcomeBackgroundPromise = (async () => {
       const bgPath = path.join(__dirname, 'assets', 'uni-welcome-bg.png');
