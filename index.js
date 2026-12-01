@@ -27,6 +27,10 @@ const fs = require('fs');
 const path = require('path');
 const { MongoClient } = require('mongodb');
 const crypto = require('crypto');
+const sharp = require('sharp');
+// Keep libvips worker/cache usage predictable on small ModVC instances.
+sharp.concurrency(1);
+sharp.cache({ memory: 24, files: 10, items: 20 });
 
 const MONGODB_URI = process.env.MONGODB_URI;
 const MONGODB_DB_NAME = process.env.MONGODB_DB_NAME || 'uni_bot';
@@ -228,6 +232,9 @@ async function initializeMongoDB() {
           clearInterval(runtimeLockHeartbeat);
           runtimeLockHeartbeat = null;
           client.destroy();
+          if (mongoClient) await mongoClient.close().catch(() => {});
+          mongoClient = null;
+          process.exitCode = 1;
           return;
         }
         consecutiveHeartbeatFailures = 0;
@@ -240,6 +247,9 @@ async function initializeMongoDB() {
           clearInterval(runtimeLockHeartbeat);
           runtimeLockHeartbeat = null;
           client.destroy();
+          if (mongoClient) await mongoClient.close().catch(() => {});
+          mongoClient = null;
+          process.exitCode = 1;
         }
       }
     }, 30000);
@@ -1178,7 +1188,6 @@ client.on('inviteDelete', invite => {
 let welcomeBackgroundPromise;
 
 async function createWelcomeCard(member, memberCount) {
-  const sharp = require('sharp');
   if (!welcomeBackgroundPromise) {
     welcomeBackgroundPromise = (async () => {
       const bgPath = path.join(__dirname, 'assets', 'uni-welcome-bg.png');
@@ -1389,7 +1398,7 @@ client.on('messageDelete', async (message) => {
     const history=deletedSnipes.get(message.channel.id)||[];
     history.unshift({id:message.id,authorId:message.author.id,authorTag:message.author.tag,content:message.content||'[no text]',attachments:[...message.attachments.values()].map(a=>a.url),time:Date.now()});
     deletedSnipes.set(message.channel.id,history.slice(0,100));
-    if (deletedSnipes.size > 500) deletedSnipes.delete(deletedSnipes.keys().next().value);
+    if (deletedSnipes.size > 200) deletedSnipes.delete(deletedSnipes.keys().next().value);
   } catch(error) { console.error('Snipe capture error:',error); }
 });
 
@@ -1402,7 +1411,7 @@ client.on('messageDeleteBulk', async (messages) => {
       if(history.some(item=>item.id===message.id))continue;
       history.unshift({id:message.id,authorId:message.author.id,authorTag:message.author.tag,content:message.content||'[no text]',attachments:[...message.attachments.values()].map(a=>a.url),time:Date.now()});
       deletedSnipes.set(message.channel.id,history.slice(0,100));
-      if (deletedSnipes.size > 500) deletedSnipes.delete(deletedSnipes.keys().next().value);
+      if (deletedSnipes.size > 200) deletedSnipes.delete(deletedSnipes.keys().next().value);
     }
   } catch(error) { console.error('Bulk snipe capture error:',error); }
 });
