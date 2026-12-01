@@ -20,6 +20,7 @@ const {
   OverwriteType,
   AuditLogEvent,
   WebhookClient,
+  Options,
 } = require('discord.js');
 
 const fs = require('fs');
@@ -31,7 +32,8 @@ const MONGODB_URI = process.env.MONGODB_URI;
 const MONGODB_DB_NAME = process.env.MONGODB_DB_NAME || 'uni_bot';
 let mongoClient = null;
 let mongoCollection = null;
-let mongoSaveQueue = Promise.resolve();
+let dataSaveQueue = Promise.resolve();
+let saveTimer = null;
 let runtimeLockCollection = null;
 let processedCommandCollection = null;
 let runtimeLockHeartbeat = null;
@@ -42,6 +44,9 @@ const TOKEN = process.env.DISCORD_TOKEN || process.env.MY_DISC_TOKEN || process.
 if (!TOKEN) throw new Error('Missing DISCORD_TOKEN environment variable.');
 
 const client = new Client({
+  // Keep message cache bounded; command and moderation handlers fetch what they need.
+  makeCache: Options.cacheWithLimits({ MessageManager: 100 }),
+  sweepers: { messages: { interval: 300, lifetime: 600 } },
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMembers,
@@ -85,24 +90,36 @@ function loadData() {
   } catch { return structuredClone(defaultData); }
 }
 
-function saveData() {
-  const snapshot = structuredClone(data);
-  try {
-    fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
-    fs.writeFileSync(DATA_FILE, JSON.stringify(snapshot, null, 2));
-  } catch (error) {
-    console.error('Could not save bot data locally:', error);
+// Batch frequent state changes so bursts do not repeatedly clone and rewrite the
+// entire database. Writes remain ordered, and shutdown explicitly flushes pending data.
+async function flushData() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
   }
-
-  if (mongoCollection) {
-    mongoSaveQueue = mongoSaveQueue
-      .then(() => mongoCollection.replaceOne(
+  const snapshot = structuredClone(data);
+  const serialized = JSON.stringify(snapshot, null, 2);
+  dataSaveQueue = dataSaveQueue.then(async () => {
+    await fs.promises.mkdir(path.dirname(DATA_FILE), { recursive: true });
+    await fs.promises.writeFile(DATA_FILE, serialized, 'utf8');
+    if (mongoCollection) {
+      await mongoCollection.replaceOne(
         { _id: 'main' },
         { _id: 'main', payload: snapshot, updatedAt: new Date() },
         { upsert: true }
-      ))
-      .catch(error => console.error('Could not save bot data to MongoDB:', error));
-  }
+      );
+    }
+  }).catch(error => console.error('Could not persist UNI bot data:', error));
+  return dataSaveQueue;
+}
+
+function saveData() {
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    flushData().catch(error => console.error('Scheduled data save failed:', error));
+  }, 750);
+  saveTimer.unref?.();
 }
 
 async function initializeMongoDB() {
@@ -112,7 +129,15 @@ async function initializeMongoDB() {
   }
 
   try {
-    mongoClient = new MongoClient(MONGODB_URI, { serverSelectionTimeoutMS: 10000 });
+    mongoClient = new MongoClient(MONGODB_URI, {
+      serverSelectionTimeoutMS: 10000,
+      connectTimeoutMS: 10000,
+      socketTimeoutMS: 45000,
+      maxPoolSize: 5,
+      minPoolSize: 0,
+      maxIdleTimeMS: 30000,
+      retryWrites: true,
+    });
     await mongoClient.connect();
     const db = MONGODB_DB_NAME ? mongoClient.db(MONGODB_DB_NAME) : mongoClient.db();
 
@@ -158,7 +183,11 @@ async function initializeMongoDB() {
       return false;
     }
 
+    let heartbeatFailures = 0;
+    let heartbeatInFlight = false;
     runtimeLockHeartbeat = setInterval(async () => {
+      if (heartbeatInFlight) return;
+      heartbeatInFlight = true;
       try {
         const result = await runtimeLockCollection.updateOne(
           { _id: 'uni-discord-bot-runtime', owner: runtimeInstanceId },
@@ -168,13 +197,27 @@ async function initializeMongoDB() {
           console.error('FATAL: UNI runtime lock was lost. Disabling this bot process.');
           runtimeReady = false;
           client.destroy();
-          if (mongoClient) await mongoClient.close().catch(() => {});
           clearInterval(runtimeLockHeartbeat);
+          if (mongoClient) await mongoClient.close().catch(() => {});
+          mongoClient = null;
+          return;
         }
+        heartbeatFailures = 0;
       } catch (error) {
-        console.error('UNI runtime lock heartbeat failed:', error.message);
-        runtimeReady = false;
-        client.destroy();
+        heartbeatFailures += 1;
+        console.error('UNI runtime lock heartbeat failed (' + heartbeatFailures + '/3):', error.message);
+        // A single transient Atlas timeout should not unnecessarily kill the bot.
+        if (heartbeatFailures >= 3) {
+          console.error('FATAL: UNI runtime lock could not be renewed after 3 attempts. Disabling this process.');
+          runtimeReady = false;
+          client.destroy();
+          clearInterval(runtimeLockHeartbeat);
+          await runtimeLockCollection.deleteOne({ _id: 'uni-discord-bot-runtime', owner: runtimeInstanceId }).catch(() => {});
+          if (mongoClient) await mongoClient.close().catch(() => {});
+          mongoClient = null;
+        }
+      } finally {
+        heartbeatInFlight = false;
       }
     }, 30000);
     runtimeLockHeartbeat.unref?.();
@@ -217,6 +260,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
   process.once(signal, async () => {
     console.log('Shutting down UNI Bot and releasing runtime lock...');
     client.destroy();
+    await flushData();
     await releaseRuntimeLock();
     process.exit(0);
   });
@@ -309,6 +353,13 @@ function recordStaffAction(guildId, moderatorId, action, targetId, reason = '', 
   const last = recentStaffActionKeys.get(dedupeKey) || 0;
   if (now - last < 10000) return false;
   recentStaffActionKeys.set(dedupeKey, now);
+  if (recentStaffActionKeys.size > 5000) {
+    const cutoff = now - 60000;
+    for (const [key, timestamp] of recentStaffActionKeys) {
+      if (timestamp < cutoff) recentStaffActionKeys.delete(key);
+    }
+    while (recentStaffActionKeys.size > 5000) recentStaffActionKeys.delete(recentStaffActionKeys.keys().next().value);
+  }
   const stats = staffStatsFor(guildId, moderatorId);
   stats.actions[action] = (stats.actions[action] || 0) + 1;
   stats.lastSeen = now;
@@ -1103,14 +1154,13 @@ client.on('inviteDelete', invite => {
 
 let welcomeBackgroundPromise;
 
-async function createWelcomeCard(member, memberCount) {
+async function renderWelcomeCard(member, memberCount) {
   const sharp = require('sharp');
   if (!welcomeBackgroundPromise) {
     welcomeBackgroundPromise = (async () => {
       const bgPath = path.join(__dirname, 'assets', 'uni-welcome-bg.png');
       const bgBuffer = fs.readFileSync(bgPath);
-      return sharp(bgBuffer).resize(1200, 407, { fit: 'cover' })
-        .modulate({ brightness: 0.62 }).jpeg({ quality: 88 }).toBuffer();
+      return sharp(bgBuffer).resize({ width: 1200 }).png().toBuffer();
     })();
   }
   const background = await welcomeBackgroundPromise;
@@ -1145,22 +1195,30 @@ async function createWelcomeCard(member, memberCount) {
   const availableWidth = 835;
   const estimatedTextWidth = ('Welcome @' + displayName + ' to UNI 🪐!').length * 0.56;
   const welcomeFontSize = Math.max(34, Math.min(64, Math.floor(availableWidth / estimatedTextWidth)));
-  const overlay = Buffer.from(`<svg width="1200" height="407" xmlns="http://www.w3.org/2000/svg">
+  const overlay = Buffer.from(`<svg width="1200" height="444" xmlns="http://www.w3.org/2000/svg">
     <g fill="#000" opacity=".72" font-family="Fredoka,Arial,sans-serif">
-      <text x="313" y="181" font-size="${welcomeFontSize}">${welcomeText}</text>
-      <text x="313" y="259" font-size="32">${memberLine}</text>
+      <text x="313" y="199" font-size="${welcomeFontSize}">${welcomeText}</text>
+      <text x="313" y="280" font-size="32">${memberLine}</text>
     </g>
     <g fill="#fff" font-family="Fredoka,Arial,sans-serif">
-      <text x="310" y="178" font-size="${welcomeFontSize}">${welcomeText}</text>
-      <text x="310" y="256" font-size="32">${memberLine}</text>
+      <text x="310" y="196" font-size="${welcomeFontSize}">${welcomeText}</text>
+      <text x="310" y="277" font-size="32">${memberLine}</text>
     </g>
   </svg>`);
   return sharp(background)
     .composite([
-      { input: avatarCircle, left: 82, top: 111 },
+      { input: avatarCircle, left: 82, top: 130 },
       { input: overlay, left: 0, top: 0 }
     ])
     .jpeg({ quality: 88, mozjpeg: true }).toBuffer();
+}
+
+// Serialize welcome-card rendering to avoid sharp/libvips memory spikes during join bursts.
+let welcomeCardQueue = Promise.resolve();
+function createWelcomeCard(member, memberCount) {
+  const task = welcomeCardQueue.then(() => renderWelcomeCard(member, memberCount));
+  welcomeCardQueue = task.catch(() => {});
+  return task;
 }
 
 client.on('guildMemberAdd', async member => {
@@ -1276,8 +1334,11 @@ client.on('messageCreate', async (message) => {
     }
   }
 
+  // UNI has no configured Blehhh role; skip needless member/emoji API fetches on every message.
+  if (!BLEHHH_ROLE_ID) return;
+
   // Fetch the current member and emoji list to avoid stale/missing cache entries.
-  const member = await message.guild.members.fetch(message.author.id).catch(error => {
+  const member = message.member || await message.guild.members.fetch(message.author.id).catch(error => {
     console.error('[BLEHHH] Could not fetch message author member:', error.message);
     return null;
   });
@@ -1370,8 +1431,8 @@ async function handleCommandMessage(message) {
   if (processedCommandMessageIds.has(message.id)) return;
   processedCommandMessageIds.add(message.id);
   if (processedCommandMessageIds.size > 10000) {
-    const oldestIds = [...processedCommandMessageIds].slice(0, 5000);
-    for (const id of oldestIds) processedCommandMessageIds.delete(id);
+    const oldestIds = processedCommandMessageIds.values();
+    for (let i = 0; i < 5000; i++) processedCommandMessageIds.delete(oldestIds.next().value);
   }
   if (data.active67?.[key(message.guild.id,message.author.id)]) {
     const emoji=message.guild.emojis.cache.find(e=>e.name==='6777');
