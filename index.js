@@ -288,8 +288,8 @@ const GIFT_6777_ROLE_ID = '';
 const BLEHHH_BOOSTER_ROLE_ID = '';
 const BLEHHH_BOOSTER_TOO_ROLE_ID = '';
 const BLEHHH_ROLE_ID = '';
-const POOP_ROLE_ID = '';
-const BIRTHDAY_ROLE_ID = process.env.BIRTHDAY_ROLE_ID || '';
+const POOP_ROLE_ID = process.env.POOP_ROLE_ID || '1577639920040677466';
+const BIRTHDAY_ROLE_ID = process.env.BIRTHDAY_ROLE_ID || '1576961336477491311';
 
 function isOwnerMember(member) {
   return Boolean(member?.id && (
@@ -870,7 +870,7 @@ const slashPermissionDefaults = {
   // under Server Settings > Integrations > UNI Bot > Manage.
   blehhh: '0', unblehhh: '0', '67': '0', birthday: '0', rbirthday: '0', '6777': '0', poop: '0', reactset: '0', checkuser: '0', modcheck: '0'
 };
-const EXCLUDED_COMMANDS = new Set(['lvl','artist','embed','report','blehhh','unblehhh','67','6777','poop','modcheck','rbirthday','ship','webhook','whisper','w','checkuser','cu','wyr','nhie','setupreportlog','setupreport']);
+const EXCLUDED_COMMANDS = new Set(['lvl','artist','embed','report','blehhh','unblehhh','67','6777','modcheck','rbirthday','ship','webhook','whisper','w','checkuser','cu','wyr','nhie','setupreportlog','setupreport']);
 const slashCommands = slashCommandSpecs.filter(([name]) => !EXCLUDED_COMMANDS.has(name)).map(([name,description,options]) => {
   const requiredPermission = slashPermissionDefaults[name];
   const default_member_permissions = requiredPermission === '0'
@@ -2547,7 +2547,9 @@ async function handleCommandMessage(message) {
         return sendTemp(message.channel,'🎂 Removed the birthday effect from '+target+'.',5000);
       }
       if(!message.guild.members.me?.permissions.has(PermissionsBitField.Flags.ManageRoles))return sendTemp(message.channel,'❌ I need Manage Roles.',5000);
-      const role=message.guild.roles.cache.get(roleId);if(!role)return sendTemp(message.channel,'❌ Birthday role not found.',5000);
+      const role=message.guild.roles.cache.get(roleId);if(!role)return sendTemp(message.channel,'❌ Birthday role not found. Check BIRTHDAY_ROLE_ID.',5000);
+      const botMember=message.guild.members.me;
+      if(role.managed||!botMember||role.position>=botMember.roles.highest.position)return sendTemp(message.channel,'❌ I cannot manage the birthday role. Move my bot role above it.',6000);
       await target.roles.add(role,'Birthday effect by '+message.author.tag);
       const birthdayEmoji=message.guild.emojis.cache.find(e=>e.name==='birthday')||'🎂';
       scheduleTimedReaction(message.guild,target.id,{kind:'birthday',emoji:String(birthdayEmoji),roleId:roleId,expiresAt:Date.now()+86400000});
@@ -2573,8 +2575,10 @@ async function handleCommandMessage(message) {
         kind='reactset-'+message.author.id;
       }
       if(roleId){
-        if(!message.guild.members.me?.permissions.has(PermissionsBitField.Flags.ManageRoles))return sendTemp(message.channel,'❌ I need Manage Roles.',5000);
-        const role=message.guild.roles.cache.get(roleId);if(!role)return sendTemp(message.channel,'❌ Configured role not found.',5000);
+        const botMember=message.guild.members.me;
+        if(!botMember?.permissions.has(PermissionsBitField.Flags.ManageRoles))return sendTemp(message.channel,'❌ I need Manage Roles.',5000);
+        const role=message.guild.roles.cache.get(roleId);if(!role)return sendTemp(message.channel,'❌ Configured '+kind+' role not found. Check the role ID.',5000);
+        if(role.managed||role.position>=botMember.roles.highest.position)return sendTemp(message.channel,'❌ I cannot manage the '+kind+' role. Move my bot role above it.',6000);
         await target.roles.add(role,kind+' effect by '+message.author.tag);
       }
       scheduleTimedReaction(message.guild,target.id,{kind:kind,emoji:String(emoji),roleId:roleId,expiresAt:Date.now()+duration});
