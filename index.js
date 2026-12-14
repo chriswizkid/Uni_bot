@@ -2145,7 +2145,7 @@ async function handleCommandMessage(message) {
     if (cmd === 'ticket') {
       if (!hasPerm(message.member, PermissionsBitField.Flags.ManageGuild)) return sendTemp(message.channel, '❌ You need **Manage Server** permission.', 5000);
       const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2,7)}`;
-      data.tickets[id] = { guildId: message.guild.id, createdBy: message.author.id, panelChannelId: message.channel.id, panelMessageId: null, categoryId: null, name: 'ticket', color: 0x5865F2, title: 'Create Ticket', embedColor: 0x5865F2, tagId: null, tagType: null, tagIds: [], tagTypes: [] };
+      data.tickets[id] = { guildId: message.guild.id, createdBy: message.author.id, panelChannelId: message.channel.id, panelMessageId: null, categoryId: null, name: 'ticket', color: 0x5865F2, title: 'Create Ticket', embedColor: 0x5865F2, tagId: null, tagType: null, tagIds: [], tagTypes: [], questions: [] };
       saveData();
       const b = new ButtonBuilder().setCustomId(`ticket:setupopen:${id}`).setLabel('Set Up Ticket Panel').setEmoji('🎟️').setStyle(ButtonStyle.Primary);
       await safeDelete(message);
@@ -2160,12 +2160,12 @@ async function handleCommandMessage(message) {
       const groupId = `multi-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,7)}`;
       data.ticketPanels[groupId] = { guildId: message.guild.id, createdBy: message.author.id, panelChannelId: message.channel.id, panelMessageId: null, ticketIds: [], panelTitle: 'General Support 📬', panelDescription: 'Choose a ticket type below and our team will help you.', footerText: 'UNI Bot ~ Built for Rivals. United by UNI.', embedColor: 0x232428 };
       const id = `mt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,7)}`;
-      data.tickets[id] = { guildId: message.guild.id, createdBy: message.author.id, panelChannelId: message.channel.id, panelMessageId: null, categoryId: null, name: 'ticket', color: 0x5865F2, title: 'Create Ticket', embedColor: 0x5865F2, tagId: null, tagType: null, tagIds: [], tagTypes: [], panelGroupId: groupId };
+      data.tickets[id] = { guildId: message.guild.id, createdBy: message.author.id, panelChannelId: message.channel.id, panelMessageId: null, categoryId: null, name: 'ticket', color: 0x5865F2, title: 'Create Ticket', embedColor: 0x5865F2, tagId: null, tagType: null, tagIds: [], tagTypes: [], questions: [], panelGroupId: groupId };
       data.ticketPanels[groupId].ticketIds.push(id);
       saveData();
       const b = new ButtonBuilder().setCustomId(`ticket:setupopen:${id}`).setLabel('Set Up First Ticket Type').setEmoji('🎟️').setStyle(ButtonStyle.Primary);
       await safeDelete(message);
-      const setupMessage = await message.channel.send({ embeds: [new EmbedBuilder().setColor(0x5865F2).setTitle('🎟️ Multi-Ticket Panel Setup').setDescription('Configure the first ticket type. You can add more buttons after it is created (up to 6 types per panel).')], components: [new ActionRowBuilder().addComponents(b)] });
+      const setupMessage = await message.channel.send({ embeds: [new EmbedBuilder().setColor(0x5865F2).setTitle('🎟️ Multi-Ticket Panel Setup').setDescription('Configure the first ticket type. You can add more options to the dropdown after it is created (up to 25 types).')], components: [new ActionRowBuilder().addComponents(b)] });
       data.tickets[id].setupMessageId = setupMessage.id;
       saveData();
       return setupMessage;
@@ -2599,6 +2599,110 @@ async function handleCommandMessage(message) {
 }
 client.on('messageCreate', handleCommandMessage);
 
+async function createTicketForInteraction(interaction, id, answers = []) {
+  const config = data.tickets[id];
+  if (!config || config.guildId !== interaction.guildId) {
+    return interaction.reply({ content: '❌ This ticket panel no longer exists.', ephemeral: true });
+  }
+  const existing = interaction.guild.channels.cache.find(channel => {
+    if (channel.type !== ChannelType.GuildText || !channel.topic?.startsWith('UNI-TICKET:')) return false;
+    const parts = channel.topic.split(':');
+    return parts[1] === interaction.user.id && (!parts[2] || parts[2] === id);
+  });
+  if (existing) return interaction.reply({ content: `You already have a ticket: ${existing}`, ephemeral: true });
+  const category = interaction.guild.channels.cache.get(config.categoryId);
+  if (!category || category.type !== ChannelType.GuildCategory) {
+    return interaction.reply({ content: '❌ This panel has no valid ticket category. Ask a server manager to edit it.', ephemeral: true });
+  }
+  config.tagIds ||= config.tagId ? [config.tagId] : [];
+  config.tagTypes ||= config.tagType ? [config.tagType] : [];
+  const safeBase = String(config.name || 'ticket').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'ticket';
+  const safeUser = String(interaction.user.username || interaction.user.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 25) || interaction.user.id;
+  const safeName = `${safeBase}-ticket-${safeUser}`.slice(0, 95);
+  let channel;
+  try {
+    channel = await interaction.guild.channels.create({
+      name: safeName,
+      type: ChannelType.GuildText,
+      parent: category.id,
+      topic: `UNI-TICKET:${interaction.user.id}:${id}`,
+      permissionOverwrites: [
+        { id: interaction.guild.roles.everyone.id, deny: [PermissionsBitField.Flags.ViewChannel] },
+        { id: interaction.user.id, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages, PermissionsBitField.Flags.ReadMessageHistory, PermissionsBitField.Flags.AttachFiles] },
+        ...config.tagIds.filter(tagId => tagId && tagId !== interaction.user.id && tagId !== client.user.id && tagId !== interaction.guild.roles.everyone.id).map((tagId, i) => {
+          const savedType = config.tagTypes?.[i] || (config.tagIds.length === 1 ? config.tagType : null);
+          const isRole = savedType ? savedType === 'role' : interaction.guild.roles.cache.has(tagId);
+          return { id: tagId, type: isRole ? OverwriteType.Role : OverwriteType.Member, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages, PermissionsBitField.Flags.ReadMessageHistory, PermissionsBitField.Flags.AttachFiles] };
+        }),
+        { id: client.user.id, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages, PermissionsBitField.Flags.ReadMessageHistory, PermissionsBitField.Flags.ManageChannels, PermissionsBitField.Flags.ManageMessages] }
+      ]
+    });
+  } catch (error) {
+    console.error('Ticket channel creation error:', error);
+    return interaction.reply({ content: '❌ I could not create the ticket. Check Manage Channels and the selected category.', ephemeral: true });
+  }
+
+  const close = new ButtonBuilder().setCustomId('ticket:close').setLabel('Close Ticket').setEmoji('🔒').setStyle(ButtonStyle.Danger);
+  const description = normalizeEmbedMarkdown(config.description || 'A staff member will help you here.');
+  const embed = new EmbedBuilder()
+    .setColor(config.color ?? 0x5865F2)
+    .setTitle(config.name || 'Ticket')
+    .setDescription(`${description}\n\nWelcome ${interaction.user}! A staff member will help you here.\n\nClick **Close Ticket** when you are finished.`)
+    .setFooter({ text: config.footerText || (config.panelGroupId ? data.ticketPanels[config.panelGroupId]?.footerText : null) || 'UNI Bot ~ Built for Rivals. United by UNI.', iconURL: client.user.displayAvatarURL() });
+  if (answers.length) {
+    embed.addFields(answers.slice(0, 5).map(item => ({
+      name: String(item.question || 'Question').slice(0, 256),
+      value: String(item.answer || 'No answer').slice(0, 1024)
+    })));
+  }
+  const legacyIds = config.tagIds || (config.tagId ? [config.tagId] : []);
+  const legacyTypes = config.tagTypes || (config.tagType ? [config.tagType] : []);
+  const pingIds = Array.isArray(config.pingTagIds) ? config.pingTagIds : (config.tagMode === 'access' ? [] : legacyIds);
+  const pingTypes = Array.isArray(config.pingTagTypes) ? config.pingTagTypes : (config.tagMode === 'access' ? [] : legacyTypes);
+  const tagMentions = pingIds.map((tagId, i) => pingTypes[i] === 'role' ? '<@&' + tagId + '>' : '<@' + tagId + '>');
+  const taggedUsers = pingIds.filter((tagId, i) => pingTypes[i] === 'user');
+  const taggedRoles = pingIds.filter((tagId, i) => pingTypes[i] === 'role');
+  await channel.send({
+    content: [interaction.user.toString(), ...tagMentions].join(' '),
+    embeds: [embed],
+    components: [new ActionRowBuilder().addComponents(close)],
+    allowedMentions: { users: [interaction.user.id, ...taggedUsers], roles: taggedRoles }
+  });
+  await auditLog(interaction.guild, '🎟️ Ticket Created', `${channel} was created by ${interaction.user}.`, 0x57F287, [
+    { name: 'Ticket Name', value: config.name || 'Ticket' },
+    { name: 'Ticket Creator', value: `${interaction.user.tag} (${interaction.user.id})` },
+    { name: 'Channel', value: `${channel} (${channel.id})` },
+    { name: 'Category', value: `${category.name} (${category.id})` }
+  ]);
+  return interaction.reply({ content: `🎟️ ${config.name || 'Ticket'} created: ${channel}`, ephemeral: true });
+}
+
+async function openTicketForInteraction(interaction, id) {
+  const config = data.tickets[id];
+  if (!config || config.guildId !== interaction.guildId) {
+    return interaction.reply({ content: '❌ This ticket panel no longer exists.', ephemeral: true });
+  }
+  const existing = interaction.guild.channels.cache.find(channel => {
+    if (channel.type !== ChannelType.GuildText || !channel.topic?.startsWith('UNI-TICKET:')) return false;
+    const parts = channel.topic.split(':');
+    return parts[1] === interaction.user.id && (!parts[2] || parts[2] === id);
+  });
+  if (existing) return interaction.reply({ content: `You already have a ticket: ${existing}`, ephemeral: true });
+  const questions = Array.isArray(config.questions) ? config.questions.slice(0, 5) : [];
+  if (!questions.length) return createTicketForInteraction(interaction, id);
+  const modal = new ModalBuilder().setCustomId(`ticket:answers:${id}`).setTitle(String(config.name || 'Ticket').slice(0, 45));
+  modal.addComponents(...questions.map((question, index) => new ActionRowBuilder().addComponents(
+    new TextInputBuilder()
+      .setCustomId('answer:' + index)
+      .setLabel(String(question).slice(0, 45))
+      .setStyle(TextInputStyle.Paragraph)
+      .setPlaceholder('Type your answer here...')
+      .setRequired(true)
+      .setMaxLength(1000)
+  )));
+  return interaction.showModal(modal);
+}
+
 client.on('interactionCreate', async (interaction) => {
   try {
     if (interaction.guildId && interaction.guildId !== UNI_GUILD_ID) {
@@ -2924,7 +3028,8 @@ client.on('interactionCreate', async (interaction) => {
       if(interaction.user.id!==c.createdBy&&!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) return interaction.reply({content:'❌ Only the panel creator or Manage Server can edit this.',ephemeral:true});
       const row1=new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('ticket:managedetails:'+id).setLabel('Edit Ticket Details').setEmoji('📝').setStyle(ButtonStyle.Primary),new ButtonBuilder().setCustomId('ticket:buttonsetup:'+id).setLabel('Edit Button').setEmoji('🎨').setStyle(ButtonStyle.Secondary));
       const row2=new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('ticket:managecategory:'+id).setLabel('Change Category').setEmoji('📁').setStyle(ButtonStyle.Secondary),new ButtonBuilder().setCustomId('ticket:managetags:'+id).setLabel('Who Can See / Mention').setEmoji('👥').setStyle(ButtonStyle.Secondary),new ButtonBuilder().setCustomId('ticket:panelsetup:'+(c.panelGroupId||id)).setLabel('Edit Public Panel').setEmoji('🖼️').setStyle(ButtonStyle.Secondary));
-      return interaction.reply({content:'**Manage this ticket type**\nChanges to category and staff access apply to new tickets. Public panel appearance can be edited separately.',components:[row1,row2],ephemeral:true});
+      const row3=new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('ticket:questions:'+id).setLabel('Configure Questions').setEmoji('❓').setStyle(ButtonStyle.Secondary));
+      return interaction.reply({content:'**Manage this ticket type**\nChanges apply to newly created tickets. Configure up to 5 questions, or leave them all blank for no form.',components:[row1,row2,row3],ephemeral:true});
     }
     if (interaction.isButton() && interaction.customId.startsWith('ticket:managedetails:')) {
       const id=interaction.customId.split(':')[2], c=data.tickets[id];
@@ -2976,6 +3081,57 @@ client.on('interactionCreate', async (interaction) => {
       const p=new MentionableSelectMenuBuilder().setCustomId('ticket:setping:'+id).setPlaceholder('Who gets access + mention?').setMinValues(0).setMaxValues(25);
       return interaction.reply({content:'Set these lists separately. Both can be used together; only the second list gets mentioned.',components:[new ActionRowBuilder().addComponents(a),new ActionRowBuilder().addComponents(p)],ephemeral:true});
     }
+    if (interaction.isButton() && interaction.customId.startsWith('ticket:questions:')) {
+      const id = interaction.customId.split(':')[2], config = data.tickets[id];
+      if (!config || config.guildId !== interaction.guildId) return interaction.reply({ content: '❌ Ticket configuration not found.', ephemeral: true });
+      if (interaction.user.id !== config.createdBy && !interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) return interaction.reply({ content: '❌ Only the panel creator or Manage Server can edit questions.', ephemeral: true });
+      const modal = new ModalBuilder().setCustomId('ticket:questionsmodal:' + id).setTitle('Ticket Questions (up to 5)');
+      const existing = Array.isArray(config.questions) ? config.questions : [];
+      for (let i = 0; i < 5; i++) {
+        const input = new TextInputBuilder()
+          .setCustomId('question:' + i)
+          .setLabel('Question ' + (i + 1) + ' (blank = skip)')
+          .setStyle(TextInputStyle.Short)
+          .setPlaceholder('Example: What do you need help with?')
+          .setRequired(false)
+          .setMaxLength(45);
+        if (existing[i]) input.setValue(String(existing[i]).slice(0, 45));
+        modal.addComponents(new ActionRowBuilder().addComponents(input));
+      }
+      return interaction.showModal(modal);
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId.startsWith('ticket:questionsmodal:')) {
+      const id = interaction.customId.split(':')[2], config = data.tickets[id];
+      if (!config || config.guildId !== interaction.guildId) return interaction.reply({ content: '❌ Ticket configuration not found.', ephemeral: true });
+      if (interaction.user.id !== config.createdBy && !interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) return interaction.reply({ content: '❌ Only the panel creator or Manage Server can edit questions.', ephemeral: true });
+      const questions = [];
+      for (let i = 0; i < 5; i++) {
+        const value = interaction.fields.getTextInputValue('question:' + i).trim();
+        if (value) questions.push(value);
+      }
+      config.questions = questions;
+      saveData();
+      return interaction.reply({
+        content: questions.length
+          ? '✅ Saved ' + questions.length + ' question(s). People will answer them before their ticket channel is created.'
+          : '✅ Questions cleared. This ticket type will open without asking anything.',
+        ephemeral: true
+      });
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId.startsWith('ticket:answers:')) {
+      const id = interaction.customId.split(':')[2], config = data.tickets[id];
+      if (!config || config.guildId !== interaction.guildId) return interaction.reply({ content: '❌ This ticket panel no longer exists.', ephemeral: true });
+      const questions = Array.isArray(config.questions) ? config.questions.slice(0, 5) : [];
+      if (!questions.length) return createTicketForInteraction(interaction, id);
+      const answers = questions.map((question, index) => ({
+        question,
+        answer: interaction.fields.getTextInputValue('answer:' + index).trim()
+      }));
+      return createTicketForInteraction(interaction, id, answers);
+    }
+
     if (interaction.isButton() && interaction.customId.startsWith('ticket:setupopen:')) {
       const id=interaction.customId.split(':')[2], config=data.tickets[id];
       if(!config||config.guildId!==interaction.guildId) return interaction.reply({content:'❌ This ticket setup no longer exists.',ephemeral:true});
@@ -3093,16 +3249,25 @@ client.on('interactionCreate', async (interaction) => {
       let panelMessage;
       if(group) {
         if(!group.ticketIds.includes(id)) group.ticketIds.push(id);
-        const configuredIds = group.ticketIds.filter(ticketId => data.tickets[ticketId]?.buttonLabel && data.tickets[ticketId]?.categoryId).slice(0,6);
+        const configuredIds = group.ticketIds.filter(ticketId => data.tickets[ticketId]?.buttonLabel && data.tickets[ticketId]?.categoryId).slice(0,25);
         const panelEmbed = new EmbedBuilder()
           .setColor(group.embedColor ?? 0x232428)
           .setTitle(group.panelTitle || 'General Support 📬')
           .setDescription(normalizeEmbedMarkdown(group.panelDescription || 'Choose a ticket type below and our team will help you.'))
           .setFooter({ text: group.footerText || 'UNI Bot ~ Built for Rivals. United by UNI.', iconURL: client.user.displayAvatarURL() });
-        const panelButtons = configuredIds.map(buildTicketButton);
-        const panelRows = [];
-        for (let i = 0; i < panelButtons.length; i += 5) panelRows.push(new ActionRowBuilder().addComponents(...panelButtons.slice(i, i + 5)));
-        if(!panelButtons.length) return interaction.reply({content:'❌ No configured ticket types found.',ephemeral:true});
+        const ticketMenu = new StringSelectMenuBuilder()
+          .setCustomId('ticket:selecttype')
+          .setPlaceholder('Select a ticket category')
+          .setMinValues(1)
+          .setMaxValues(1)
+          .addOptions(configuredIds.map(ticketId => {
+            const ticketConfig = data.tickets[ticketId];
+            const option = { label: String(ticketConfig.buttonLabel || ticketConfig.name || 'Ticket').slice(0, 100), description: String(ticketConfig.description || 'Open this ticket type').replace(/\s+/g, ' ').slice(0, 100), value: ticketId };
+            if (ticketConfig.buttonEmoji) option.emoji = ticketConfig.buttonEmoji;
+            return option;
+          }));
+        const panelRows = [new ActionRowBuilder().addComponents(ticketMenu)];
+        if(!configuredIds.length) return interaction.reply({content:'❌ No configured ticket types found.',ephemeral:true});
         if(group.panelMessageId) {
           const panelChannel = await client.channels.fetch(group.panelChannelId).catch(()=>null);
           panelMessage = panelChannel?.messages ? await panelChannel.messages.fetch(group.panelMessageId).catch(()=>null) : null;
@@ -3133,8 +3298,9 @@ client.on('interactionCreate', async (interaction) => {
       }
       const configuredCount = group ? group.ticketIds.filter(ticketId => data.tickets[ticketId]?.buttonLabel && data.tickets[ticketId]?.categoryId).length : 5;
       const editPanel = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(group ? `ticket:panelsetup:${config.panelGroupId}` : `ticket:panelsetup:${id}`).setLabel('Edit Panel Title, Description & Footer').setEmoji('📝').setStyle(ButtonStyle.Secondary));
-      const addMore = group && configuredCount < 6 ? new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`ticket:addtype:${config.panelGroupId}`).setLabel('Add Another Ticket Type').setEmoji('➕').setStyle(ButtonStyle.Secondary)) : null;
-      await interaction.reply({content:`✅ Ticket panel created/updated! Button: **${label}** · Color: **${config.buttonStyleName}**.${group?' You can edit the shared embed or add another ticket type below.':' You can edit the embed footer below.'}`,components:addMore?[editPanel,addMore]:[editPanel],ephemeral:true});
+      const questionSetup = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`ticket:questions:${id}`).setLabel('Configure Questions').setEmoji('❓').setStyle(ButtonStyle.Secondary));
+      const addMore = group && configuredCount < 25 ? new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`ticket:addtype:${config.panelGroupId}`).setLabel('Add Another Ticket Type').setEmoji('➕').setStyle(ButtonStyle.Secondary)) : null;
+      await interaction.reply({content:`✅ Ticket type saved! Public option: **${label}** · Color: **${config.buttonStyleName}**. Next, configure questions (or leave them blank for no questions).${group?' You can also add more types to the dropdown.':''}`,components:addMore?[questionSetup,editPanel,addMore]:[questionSetup,editPanel],ephemeral:true});
       return auditLog(interaction.guild,'🎟️ Ticket Panel Configured',`${interaction.user} configured **${config.name}** with a private ticket category and a ${config.buttonStyleName} button.`,0x5865F2);
     }
 
@@ -3200,7 +3366,7 @@ client.on('interactionCreate', async (interaction) => {
       if(!group||group.guildId!==interaction.guildId) return interaction.reply({content:'❌ This multi-ticket panel setup no longer exists.',ephemeral:true});
       if(interaction.user.id!==group.createdBy&&!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) return interaction.reply({content:'❌ Only the panel creator or Manage Server can add ticket types.',ephemeral:true});
       const configuredCount=group.ticketIds.filter(ticketId=>data.tickets[ticketId]?.buttonLabel&&data.tickets[ticketId]?.categoryId).length;
-      if(configuredCount>=6) return interaction.reply({content:'❌ This panel already has 6 ticket types, the current limit.',ephemeral:true});
+      if(configuredCount>=25) return interaction.reply({content:'❌ This dropdown already has 25 ticket types, Discord’s maximum.',ephemeral:true});
       const id=`mt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,7)}`;
       data.tickets[id]={guildId:group.guildId,createdBy:group.createdBy,panelChannelId:group.panelChannelId,panelMessageId:group.panelMessageId,categoryId:null,name:'ticket',color:0x5865F2,title:'Create Ticket',embedColor:0x5865F2,tagId:null,tagType:null,tagIds:[],tagTypes:[],panelGroupId:groupId};
       group.ticketIds.push(id);
@@ -3209,39 +3375,13 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({content:'Configure the next ticket type. It will be added to the same public panel with its own embed, category, tags, button label, emoji, and color.',components:[new ActionRowBuilder().addComponents(setupButton)],ephemeral:true});
     }
     if (interaction.isButton() && interaction.customId.startsWith('ticket:create:')) {
-      const id=interaction.customId.split(':')[2], config=data.tickets[id];
-      if(!config||config.guildId!==interaction.guildId) return interaction.reply({content:'❌ This ticket panel no longer exists.',ephemeral:true});
-      const existing=interaction.guild.channels.cache.find(c=>{ if(c.type!==ChannelType.GuildText||!c.topic?.startsWith('UNI-TICKET:')) return false; const parts=c.topic.split(':'); return parts[1]===interaction.user.id && (!parts[2] || parts[2]===id); });
-      if(existing) return interaction.reply({content:`You already have a ticket: ${existing}`,ephemeral:true});
-      const category=interaction.guild.channels.cache.get(config.categoryId);
-      if (!config.tagIds) config.tagIds = config.tagId ? [config.tagId] : [];
-      if (!config.tagTypes) config.tagTypes = config.tagType ? [config.tagType] : [];
-      if(!category||category.type!==ChannelType.GuildCategory) return interaction.reply({content:'❌ This panel has no valid ticket category.',ephemeral:true});
-      const safeBase=String(config.name||'ticket').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,60)||'ticket';
-      const safeUser=String(interaction.user.username||interaction.user.id).toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,25)||interaction.user.id;
-      const safeName=`${safeBase}-ticket-${safeUser}`.slice(0,95);
-      let channel;
-      try{ channel=await interaction.guild.channels.create({name:safeName,type:ChannelType.GuildText,parent:category.id,topic:`UNI-TICKET:${interaction.user.id}:${id}`,permissionOverwrites:[
-        {id:interaction.guild.roles.everyone.id,deny:[PermissionsBitField.Flags.ViewChannel]},
-        {id:interaction.user.id,allow:[PermissionsBitField.Flags.ViewChannel,PermissionsBitField.Flags.SendMessages,PermissionsBitField.Flags.ReadMessageHistory,PermissionsBitField.Flags.AttachFiles]},
-        ...((config.tagIds || (config.tagId ? [config.tagId] : [])).filter(tagId => tagId && tagId !== interaction.user.id && tagId !== client.user.id && tagId !== interaction.guild.roles.everyone.id).map((tagId, i) => {
-          const savedType = config.tagTypes?.[i] || (config.tagIds?.length === 1 ? config.tagType : null);
-          const isRole = savedType ? savedType === 'role' : interaction.guild.roles.cache.has(tagId);
-          return { id: tagId, type: isRole ? OverwriteType.Role : OverwriteType.Member, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages, PermissionsBitField.Flags.ReadMessageHistory, PermissionsBitField.Flags.AttachFiles] };
-        })),
-        {id:client.user.id,allow:[PermissionsBitField.Flags.ViewChannel,PermissionsBitField.Flags.SendMessages,PermissionsBitField.Flags.ReadMessageHistory,PermissionsBitField.Flags.ManageChannels,PermissionsBitField.Flags.ManageMessages]}
-      ]}); }catch(err){console.error('Ticket channel creation error:',err);return interaction.reply({content:'❌ I could not create the ticket. Check Manage Channels and the selected category.',ephemeral:true});}
-      const close=new ButtonBuilder().setCustomId('ticket:close').setLabel('Close Ticket').setEmoji('🔒').setStyle(ButtonStyle.Danger);
-      const emb=new EmbedBuilder().setColor(config.color).setTitle(config.name).setDescription(normalizeEmbedMarkdown(config.description + `\n\nWelcome ${interaction.user}! A staff member will help you here.\n\nClick **Close Ticket** when you are finished.`)).setFooter({text:config.footerText || (config.panelGroupId ? data.ticketPanels[config.panelGroupId]?.footerText : null) || 'UNI Bot ~ Built for Rivals. United by UNI.', iconURL:client.user.displayAvatarURL()});
-      const legacyIds=config.tagIds||(config.tagId?[config.tagId]:[]), legacyTypes=config.tagTypes||(config.tagType?[config.tagType]:[]);
-      const pingIds=Array.isArray(config.pingTagIds)?config.pingTagIds:(config.tagMode==='access'?[]:legacyIds);
-      const pingTypes=Array.isArray(config.pingTagTypes)?config.pingTagTypes:(config.tagMode==='access'?[]:legacyTypes);
-      const tagMentions=pingIds.map((tagId,i)=>pingTypes[i]==='role'?'<@&'+tagId+'>':'<@'+tagId+'>');
-      const taggedUsers=pingIds.filter((tagId,i)=>pingTypes[i]==='user');
-      const taggedRoles=pingIds.filter((tagId,i)=>pingTypes[i]==='role');
-       await channel.send({content:[interaction.user.toString(),...tagMentions].join(' '),embeds:[emb],components:[new ActionRowBuilder().addComponents(close)],allowedMentions:{users:[interaction.user.id,...taggedUsers],roles:taggedRoles}});
-      await auditLog(interaction.guild,'🎟️ Ticket Created',`${channel} was created by ${interaction.user}.`,0x57F287,[{name:'Ticket Name',value:config.name},{name:'Ticket Creator',value:`${interaction.user.tag} (${interaction.user.id})`},{name:'Channel',value:`${channel} (${channel.id})`},{name:'Category',value:`${category.name} (${category.id})`}]);
-      return interaction.reply({content:`🎟️ ${config.name} created: ${channel}`,ephemeral:true});
+      const id = interaction.customId.split(':')[2];
+      return openTicketForInteraction(interaction, id);
+    }
+
+    if (interaction.isStringSelectMenu() && interaction.customId === 'ticket:selecttype') {
+      const id = interaction.values[0];
+      return openTicketForInteraction(interaction, id);
     }
 
     if (interaction.isButton() && interaction.customId==='ticket:close') {
