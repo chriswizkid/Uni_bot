@@ -2604,15 +2604,16 @@ async function createTicketForInteraction(interaction, id, answers = []) {
   if (!config || config.guildId !== interaction.guildId) {
     return interaction.reply({ content: '❌ This ticket panel no longer exists.', ephemeral: true });
   }
+  await interaction.deferReply({ ephemeral: true });
   const existing = interaction.guild.channels.cache.find(channel => {
     if (channel.type !== ChannelType.GuildText || !channel.topic?.startsWith('UNI-TICKET:')) return false;
     const parts = channel.topic.split(':');
     return parts[1] === interaction.user.id && (!parts[2] || parts[2] === id);
   });
-  if (existing) return interaction.reply({ content: `You already have a ticket: ${existing}`, ephemeral: true });
+  if (existing) return interaction.editReply({ content: `You already have a ticket: ${existing}` });
   const category = interaction.guild.channels.cache.get(config.categoryId);
   if (!category || category.type !== ChannelType.GuildCategory) {
-    return interaction.reply({ content: '❌ This panel has no valid ticket category. Ask a server manager to edit it.', ephemeral: true });
+    return interaction.editReply({ content: '❌ This panel has no valid ticket category. Ask a server manager to edit it.' });
   }
   config.tagIds ||= config.tagId ? [config.tagId] : [];
   config.tagTypes ||= config.tagType ? [config.tagType] : [];
@@ -2639,7 +2640,7 @@ async function createTicketForInteraction(interaction, id, answers = []) {
     });
   } catch (error) {
     console.error('Ticket channel creation error:', error);
-    return interaction.reply({ content: '❌ I could not create the ticket. Check Manage Channels and the selected category.', ephemeral: true });
+    return interaction.editReply({ content: '❌ I could not create the ticket. Check Manage Channels and the selected category.' });
   }
 
   const close = new ButtonBuilder().setCustomId('ticket:close').setLabel('Close Ticket').setEmoji('🔒').setStyle(ButtonStyle.Danger);
@@ -2674,7 +2675,7 @@ async function createTicketForInteraction(interaction, id, answers = []) {
     { name: 'Channel', value: `${channel} (${channel.id})` },
     { name: 'Category', value: `${category.name} (${category.id})` }
   ]);
-  return interaction.reply({ content: `🎟️ ${config.name || 'Ticket'} created: ${channel}`, ephemeral: true });
+  return interaction.editReply({ content: `🎟️ ${config.name || 'Ticket'} created: ${channel}` });
 }
 
 async function openTicketForInteraction(interaction, id) {
